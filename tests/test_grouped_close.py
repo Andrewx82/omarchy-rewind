@@ -79,6 +79,11 @@ class WindowManager:
             del self.clients[address]
         elif "hl.dsp.window.float" in command:
             client["floating"] = 'action = "enable"' in command
+        elif "hl.dsp.window.set_prop" in command:
+            prop_m = re.search(r'prop = "([^"]+)"', command)
+            val_m = re.search(r'value = "([^"]+)"', command)
+            if prop_m and val_m:
+                client.setdefault("props", {})[prop_m.group(1)] = val_m.group(1)
         elif "hl.dsp.group.toggle" in command:
             if client["grouped"]:
                 for member in client["grouped"].copy():
@@ -1009,6 +1014,164 @@ class AudioMuteTests(unittest.TestCase):
             res = rewind.pause_window_media({"address": "0x2", "pid": 5000, "class": "chromium"})
             self.assertIsNone(res)
             mock_mpris.assert_not_called()
+
+
+class Hyprland057RegressionTests(unittest.TestCase):
+    """Regression tests for Issue #5 (Hyprland 0.57 flash, fadeout, and stale special focus)."""
+
+    def setUp(self):
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tempdir.cleanup)
+        self.directory = Path(self.tempdir.name)
+        self.state_file = self.directory / "state.json"
+        self.wm = WindowManager(count=2)
+        for c in self.wm.clients.values():
+            c["grouped"] = []
+        self.state = {
+            "enabled": True,
+            "countdown_enabled": False,
+            "countdown_seconds": 15,
+            "pause_media": False,
+            "queue": [],
+        }
+        self.state_file.write_text(json.dumps(self.state))
+
+        replacements = {
+            "STATE_DIR": self.directory,
+            "STATE_FILE": self.state_file,
+            "LOCK_FILE": self.directory / "state.lock",
+            "get_active_window": self.wm.active_window,
+            "get_all_clients": self.wm.all_clients,
+            "hypr_dispatch": self.wm.dispatch,
+            "hypr_eval": self.wm.evaluate,
+        }
+        for name, value in replacements.items():
+            patcher = patch.object(rewind, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        for name in ("show_osd", "notify_shell_widget", "pause_window_media", "mute_window_audio", "unmute_window_audio", "prepare_window_audio_for_close"):
+            patcher = patch.object(rewind, name, return_value=None)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_terminate_window_disables_anim_only_for_special_rewind(self):
+        # Put 0x2 on special:rewind (Hyprland 0.57 format: no workspace.id)
+        self.wm.clients["0x2"]["workspace"] = {
+            "address": "special:rewind",
+            "type": "special",
+            "name": "special:rewind",
+        }
+        rewind.terminate_window("0x2", 1002)
+
+        set_prop_idx = next(
+            (i for i, cmd in enumerate(self.wm.commands)
+             if 'hl.dsp.window.set_prop' in cmd and 'prop = "no_anim"' in cmd and 'value = "1"' in cmd and 'address:0x2' in cmd),
+            None,
+        )
+        close_idx = next(
+            (i for i, cmd in enumerate(self.wm.commands)
+             if 'hl.dsp.window.close' in cmd and 'address:0x2' in cmd),
+            None,
+        )
+        self.assertIsNotNone(set_prop_idx)
+        self.assertIsNotNone(close_idx)
+        self.assertLess(set_prop_idx, close_idx)
+
+        # Normal workspace window 0x1 should not get no_anim set
+        self.wm.commands.clear()
+        rewind.terminate_window("0x1", 1001)
+        self.assertFalse(any('prop = "no_anim"' in cmd for cmd in self.wm.commands))
+
+    def test_close_disables_focus_on_activate_and_restore_unsets(self):
+        self.wm.active = "0x2"
+        rewind.action_close()
+
+        self.assertTrue(any(
+            'hl.dsp.window.set_prop' in cmd and 'prop = "focus_on_activate"' in cmd and 'value = "0"' in cmd and 'address:0x2' in cmd
+            for cmd in self.wm.commands
+        ))
+        self.assertEqual(self.wm.clients["0x2"]["props"].get("focus_on_activate"), "0")
+
+        self.wm.commands.clear()
+        rewind.action_restore()
+        self.assertTrue(any(
+            'hl.dsp.window.set_prop' in cmd and 'prop = "focus_on_activate"' in cmd and 'value = "unset"' in cmd and 'address:0x2' in cmd
+            for cmd in self.wm.commands
+        ))
+        self.assertEqual(self.wm.clients["0x2"]["props"].get("focus_on_activate"), "unset")
+
+    def test_flush_workspace_focus_guards_special_and_empty_bounce(self):
+        eval_calls = []
+
+        def capture_eval(code):
+            eval_calls.append(code)
+            return True
+
+        with patch.object(rewind, "hypr_eval", side_effect=capture_eval):
+            rewind.flush_workspace_focus("special:scratchpad")
+            code = eval_calls[0]
+            # Must only refocus inside from_ws if from_ws is actually open
+            self.assertIn('if from_ws ~= "" and spec and spec.name == from_ws then', code)
+            # Must close empty special workspace cleanly instead of bouncing
+            self.assertIn('hl.dispatch(hl.dsp.workspace.toggle_special(from_ws:sub(9)))', code)
+            # Must not touch regular workspace if another special workspace is open
+            self.assertIn('if spec then\n    return\nend', code)
+            # Must guard empty-workspace bounce so Hyprland 0.57 never flashes workspace 1/2
+            self.assertIn('local aw = hl.get_active_window()', code)
+            self.assertIn('if aw and aw.workspace and aw.workspace.name == "special:rewind" then', code)
+
+    def test_get_active_window_ignores_hidden_special_workspace(self):
+        # Hyprland 0.57 can report a hidden scratchpad window as activewindow with visible=true and no workspace.id
+        stale_aw = {
+            "address": "0x55a0787d9b40",
+            "mapped": True,
+            "visible": True,
+            "hidden": False,
+            "class": "chromium",
+            "workspace": {
+                "address": "special:scratchpad",
+                "type": "special",
+                "name": "special:scratchpad",
+            },
+        }
+        monitors_closed = [{"name": "eDP-1", "specialWorkspace": {"address": "", "type": "", "name": ""}}]
+        monitors_open = [{"name": "eDP-1", "specialWorkspace": {"address": "special:scratchpad", "type": "special", "name": "special:scratchpad"}}]
+
+        def fake_run_closed(cmd, *args, **kwargs):
+            if cmd[:2] == ["hyprctl", "activewindow"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(stale_aw), stderr="")
+            if cmd[:2] == ["hyprctl", "monitors"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(monitors_closed), stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        def fake_run_open(cmd, *args, **kwargs):
+            if cmd[:2] == ["hyprctl", "activewindow"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(stale_aw), stderr="")
+            if cmd[:2] == ["hyprctl", "monitors"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(monitors_open), stderr="")
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="")
+
+        # Test real get_active_window directly via a fresh module import
+        fresh_loader = importlib.machinery.SourceFileLoader("rewind_fresh", str(SCRIPT))
+        mod_spec = importlib.util.spec_from_loader(fresh_loader.name, fresh_loader)
+        fresh = importlib.util.module_from_spec(mod_spec)
+        fresh_loader.exec_module(fresh)
+
+        with patch.object(fresh.subprocess, "run", side_effect=fake_run_closed):
+            self.assertIsNone(fresh.get_active_window())
+
+        with patch.object(fresh.subprocess, "run", side_effect=fake_run_open):
+            res = fresh.get_active_window()
+            self.assertIsNotNone(res)
+            self.assertEqual(res["address"], "0x55a0787d9b40")
+
+    def test_action_close_noop_when_no_visible_active_window(self):
+        self.wm.active = None
+        self.wm.commands.clear()
+        rewind.action_close()
+        # Must NOT issue an untargeted hl.dsp.window.close()
+        self.assertEqual(self.wm.commands, [])
 
 
 if __name__ == "__main__":

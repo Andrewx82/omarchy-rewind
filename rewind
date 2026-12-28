@@ -20,7 +20,7 @@ STATE_FILE = STATE_DIR / "state.json"
 LOCK_FILE = STATE_DIR / "state.lock"
 SPECIAL_WORKSPACE = "special:rewind"
 DEFAULT_GRACE_PERIOD = 15.0  # seconds
-VERSION = "1.2.4"
+VERSION = "1.3.0"
 
 
 def ensure_state_dir():
@@ -103,8 +103,33 @@ def hypr_eval(cmd: str):
     return hypr_command("eval", cmd)
 
 
+def get_active_special_workspaces():
+    """Returns the set of special workspace names currently open on any monitor,
+    or None if the monitor query failed."""
+    try:
+        res = subprocess.run(
+            ["hyprctl", "monitors", "-j"],
+            capture_output=True,
+            text=True,
+            timeout=2
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            active_specials = set()
+            for mon in json.loads(res.stdout):
+                spec = mon.get("specialWorkspace") or {}
+                name = spec.get("name") if isinstance(spec, dict) else ""
+                if name:
+                    active_specials.add(name)
+            return active_specials
+    except Exception:
+        pass
+    return None
+
+
 def get_active_window():
-    """Returns active window metadata from hyprctl activewindow -j."""
+    """Returns active window metadata from hyprctl activewindow -j.
+    Ignores stale hidden special-workspace windows (Hyprland 0.57 can retain a
+    closed scratchpad window as activewindow with visible=true)."""
     try:
         res = subprocess.run(
             ["hyprctl", "activewindow", "-j"],
@@ -116,6 +141,12 @@ def get_active_window():
             data = json.loads(res.stdout)
             addr = data.get("address")
             if addr and addr != "0x0" and data.get("mapped", True):
+                ws = data.get("workspace") or {}
+                ws_name = str(ws.get("name") or ws.get("address") or "") if isinstance(ws, dict) else ""
+                if ws_name.startswith("special:"):
+                    active_specials = get_active_special_workspaces()
+                    if active_specials is not None and ws_name not in active_specials:
+                        return None
                 return data
     except Exception:
         pass
@@ -290,6 +321,15 @@ def terminate_window(addr: str, pid: int = None):
     prepare_window_audio_for_close({"address": addr, "pid": pid, "class": client_class})
 
     if target_client is not None:
+        # Disable close animation/fadeout for windows hidden on special:rewind.
+        # On Hyprland 0.57, closing the last window on a hidden special workspace while
+        # another special workspace (e.g. scratchpad) is open snapshots the hidden window
+        # and renders its fadeout over the active workspace once special:rewind is destroyed.
+        target_ws = target_client.get("workspace", {})
+        target_ws_name = str(target_ws.get("name") or target_ws.get("address") or "") if isinstance(target_ws, dict) else str(target_ws)
+        if target_ws_name == SPECIAL_WORKSPACE:
+            hypr_dispatch(f'hl.dsp.window.set_prop({{ window = "address:{addr}", prop = "no_anim", value = "1" }})')
+
         # Phase 1: Graceful close request
         hypr_dispatch(f'hl.dsp.window.close({{ window = "address:{addr}" }})')
 
@@ -779,15 +819,17 @@ def prepare_window_audio_for_close(target: dict):
 
 def flush_workspace_focus(ws_name: str = None):
     """Ensures Hyprland does not keep a hidden window as the active window,
-    preserves focus within special workspaces (e.g. scratchpads), returns focus
-    to the most recently used window rather than arbitrary list order,
-    and ensures special:rewind is closed so it never unexpectedly re-opens."""
+    preserves focus within open special workspaces (e.g. scratchpads), returns
+    focus to the most recently used window rather than arbitrary list order,
+    avoids workspace-bounce flashes when a workspace becomes empty, and ensures
+    special:rewind is closed so it never unexpectedly re-opens."""
     safe_ws = ws_name if (ws_name and ws_name != SPECIAL_WORKSPACE
                           and re.fullmatch(r"special:[A-Za-z0-9_-]+", ws_name)) else ""
     return hypr_eval(f'''
 local spec = hl.get_active_special_workspace()
 if spec and spec.name == "{SPECIAL_WORKSPACE}" then
     hl.dispatch(hl.dsp.workspace.toggle_special("rewind"))
+    spec = hl.get_active_special_workspace()
 end
 
 local function last_used(list)
@@ -802,7 +844,7 @@ local function last_used(list)
 end
 
 local from_ws = "{safe_ws}"
-if from_ws ~= "" then
+if from_ws ~= "" and spec and spec.name == from_ws then
     local inside = nil
     local ok, res = pcall(hl.get_workspace_windows, from_ws)
     if ok and type(res) == "table" and #res > 0 then
@@ -819,7 +861,14 @@ if from_ws ~= "" then
     if inside and #inside > 0 then
         hl.dispatch(hl.dsp.focus({{ window = last_used(inside) }}))
         return
+    else
+        hl.dispatch(hl.dsp.workspace.toggle_special(from_ws:sub(9)))
+        spec = hl.get_active_special_workspace()
     end
+end
+
+if spec then
+    return
 end
 
 local curr_ws = hl.get_active_workspace()
@@ -827,10 +876,13 @@ local remaining = hl.get_workspace_windows(curr_ws)
 if remaining and #remaining > 0 then
     hl.dispatch(hl.dsp.focus({{ window = last_used(remaining) }}))
 else
-    local curr_name = curr_ws.name
-    local other = (curr_name == "1") and "2" or "1"
-    hl.dispatch(hl.dsp.focus({{ workspace = other }}))
-    hl.dispatch(hl.dsp.focus({{ workspace = curr_name }}))
+    local aw = hl.get_active_window()
+    if aw and aw.workspace and aw.workspace.name == "{SPECIAL_WORKSPACE}" then
+        local curr_name = curr_ws.name
+        local other = (curr_name == "1") and "2" or "1"
+        hl.dispatch(hl.dsp.focus({{ workspace = other }}))
+        hl.dispatch(hl.dsp.focus({{ workspace = curr_name }}))
+    end
 end
 ''')
 
@@ -852,13 +904,13 @@ def action_close():
 
         active = get_active_window()
         if not active:
-            # No active window to close
-            hypr_dispatch("hl.dsp.window.close()")
+            # No visible active window to close. Avoid untargeted window.close(),
+            # which on Hyprland 0.57 can close a stale hidden scratchpad window.
             return
 
         addr = active["address"]
         ws = active.get("workspace", {})
-        ws_name = str(ws.get("name", ws.get("id", "1")))
+        ws_name = str(ws.get("name") or ws.get("address") or ws.get("id") or "1")
         title = active.get("title", "") or active.get("class", "Window")
         app_class = active.get("class", "")
         group_members = active.get("grouped", [])
@@ -931,6 +983,9 @@ assert(window.workspace.name == "{SPECIAL_WORKSPACE}", "Could not hide window")
             if not move_success:
                 terminate_window(addr, active.get("pid"))
                 return
+
+        # Prevent hidden window from stealing focus or popping open special:rewind via xdg-activation
+        hypr_dispatch(f'hl.dsp.window.set_prop({{ window = "address:{addr}", prop = "focus_on_activate", value = "0" }})')
 
         flush_workspace_focus(ws_name)
 
@@ -1109,6 +1164,7 @@ def action_restore():
         )
         if move_ok and target.get("group_members") == [addr]:
             group_ok = hypr_dispatch(f'hl.dsp.group.toggle({{ window = "address:{addr}" }})')
+    hypr_dispatch(f'hl.dsp.window.set_prop({{ window = "address:{addr}", prop = "focus_on_activate", value = "unset" }})')
     hypr_dispatch(f'hl.dsp.focus({{ window = "address:{addr}" }})')
 
     # Ensure special:rewind is closed if it was left active
